@@ -1,0 +1,833 @@
+# bot_final.py
+"""
+Полный бот в одном файле (aiogram v3)
+- GoCoin валюта
+- Пополнение: 2 кнопки (Пополнить / У меня промокод)
+- Рулетка: старая логика (100/200/500/своя)
+- Вывод, промокоды, рефералы, админ-панель
+"""
+
+import asyncio
+import logging
+import sqlite3
+import uuid
+import random
+from typing import Optional
+
+from aiogram import Bot, Dispatcher, types
+from aiogram.filters import Command
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.memory import MemoryStorage
+
+# ---------------- CONFIG ----------------
+TOKEN = "8556871707:AAEveV2QYwI7Ewyttx6M2phP55ABE4gPXMo"
+TON_ADDRESS = "UQCEYQvGDtARq5j2I7vNoze0ykEhTkBZGst3Et8LZIERbZN_"
+ADMIN_CHANNEL = "@dayncik"   # либо id канала/чата
+ADMIN_ID = 1295818126
+
+COIN_NAME = "GoCoin"
+TON_TO_COIN = 200               # пополнение: 1 TON = 200 GoCoin
+WITHDRAW_COINS_PER_TON = 300    # вывод: 300 GoCoin = 1 TON
+
+MIN_DEPOSIT_TON = 0.5
+MAX_DEPOSIT_TON = 10
+MIN_WITHDRAW = 2100
+MAX_WITHDRAW = 300000
+
+MIN_BET = 100
+MAX_BET = 1000
+
+REF_BONUS = 10  # 1 реферал = +10 GoCoin
+
+DB_FILE = "bot_full.db"
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+# ---------------- init ----------------
+bot = Bot(token=TOKEN)
+dp = Dispatcher(storage=MemoryStorage())
+
+# ---------------- DB helpers ----------------
+def conn():
+    c = sqlite3.connect(DB_FILE)
+    c.row_factory = sqlite3.Row
+    return c
+
+def init_db():
+    c = conn()
+    cur = c.cursor()
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS users (
+        user_id INTEGER PRIMARY KEY,
+        username TEXT,
+        full_name TEXT,
+        balance INTEGER DEFAULT 0,
+        deposited INTEGER DEFAULT 0,
+        spent INTEGER DEFAULT 0,
+        referrer_id INTEGER,
+        referrals_count INTEGER DEFAULT 0,
+        referral_earned INTEGER DEFAULT 0,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    )
+    """)
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS pending_deposits (
+        id TEXT PRIMARY KEY,
+        user_id INTEGER,
+        ton REAL,
+        coins INTEGER,
+        photo_file_id TEXT,
+        promo_code TEXT,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    )
+    """)
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS pending_withdraws (
+        id TEXT PRIMARY KEY,
+        user_id INTEGER,
+        coins INTEGER,
+        ton_equiv REAL,
+        to_address TEXT,
+        promo_code TEXT,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    )
+    """)
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS promos (
+        code TEXT PRIMARY KEY,
+        type TEXT,
+        percent INTEGER,
+        activations INTEGER,
+        uses INTEGER DEFAULT 0,
+        description TEXT
+    )
+    """)
+    c.commit()
+    c.close()
+
+# user helpers
+def get_user(user_id: int) -> Optional[sqlite3.Row]:
+    c = conn()
+    cur = c.cursor()
+    cur.execute("SELECT * FROM users WHERE user_id = ?", (user_id,))
+    row = cur.fetchone()
+    c.close()
+    return row
+
+def ensure_user(user_id: int, username: str = "", full_name: str = "", referrer: Optional[int] = None) -> bool:
+    if get_user(user_id):
+        return False
+    c = conn()
+    cur = c.cursor()
+    cur.execute("INSERT INTO users(user_id, username, full_name) VALUES (?, ?, ?)",
+                (user_id, username, full_name))
+    c.commit()
+    # handle referrer
+    if referrer:
+        if referrer != user_id and get_user(referrer):
+            cur.execute("UPDATE users SET balance = balance + ?, referrals_count = referrals_count + 1, referral_earned = referral_earned + ? WHERE user_id = ?",
+                        (REF_BONUS, REF_BONUS, referrer))
+            c.commit()
+    c.close()
+    return True
+
+def add_balance(user_id: int, amount: int):
+    c = conn()
+    cur = c.cursor()
+    cur.execute("UPDATE users SET balance = balance + ?, deposited = deposited + ? WHERE user_id = ?", (amount, amount, user_id))
+    c.commit()
+    c.close()
+
+def deduct_balance(user_id: int, amount: int):
+    c = conn()
+    cur = c.cursor()
+    cur.execute("UPDATE users SET balance = balance - ?, spent = spent + ? WHERE user_id = ?", (amount, amount, user_id))
+    c.commit()
+    c.close()
+
+# promos
+def create_promo(code: str, ptype: str, percent: int, activations: int, description: str):
+    c = conn()
+    cur = c.cursor()
+    cur.execute("INSERT OR REPLACE INTO promos(code, type, percent, activations, uses, description) VALUES (?, ?, ?, ?, 0, ?)",
+                (code.upper(), ptype, percent, activations, description))
+    c.commit()
+    c.close()
+
+def get_promo(code: str) -> Optional[sqlite3.Row]:
+    if not code:
+        return None
+    c = conn()
+    cur = c.cursor()
+    cur.execute("SELECT * FROM promos WHERE code = ?", (code.upper(),))
+    row = cur.fetchone()
+    c.close()
+    return row
+
+def use_promo(code: str) -> bool:
+    if not code:
+        return False
+    p = get_promo(code)
+    if not p:
+        return False
+    if p["uses"] >= p["activations"]:
+        return False
+    c = conn()
+    cur = c.cursor()
+    cur.execute("UPDATE promos SET uses = uses + 1 WHERE code = ?", (code.upper(),))
+    c.commit()
+    c.close()
+    return True
+
+def list_promos():
+    c = conn()
+    cur = c.cursor()
+    cur.execute("SELECT * FROM promos")
+    rows = cur.fetchall()
+    c.close()
+    return rows
+
+def delete_promo(code: str):
+    c = conn()
+    cur = c.cursor()
+    cur.execute("DELETE FROM promos WHERE code = ?", (code.upper(),))
+    c.commit()
+    c.close()
+
+# pending
+def create_pending_deposit(pid: str, user_id: int, ton: float, coins: int, file_id: str, promo_code: Optional[str]):
+    c = conn()
+    cur = c.cursor()
+    cur.execute("INSERT INTO pending_deposits(id, user_id, ton, coins, photo_file_id, promo_code) VALUES (?, ?, ?, ?, ?, ?)",
+                (pid, user_id, ton, coins, file_id, promo_code.upper() if promo_code else None))
+    c.commit()
+    c.close()
+
+def get_pending_deposit(pid: str) -> Optional[sqlite3.Row]:
+    c = conn()
+    cur = c.cursor()
+    cur.execute("SELECT * FROM pending_deposits WHERE id = ?", (pid,))
+    row = cur.fetchone()
+    c.close()
+    return row
+
+def delete_pending_deposit(pid: str):
+    c = conn()
+    cur = c.cursor()
+    cur.execute("DELETE FROM pending_deposits WHERE id = ?", (pid,))
+    c.commit()
+    c.close()
+
+def create_pending_withdraw(wid: str, user_id: int, coins: int, ton_equiv: float, to_address: str, promo_code: Optional[str]):
+    c = conn()
+    cur = c.cursor()
+    cur.execute("INSERT INTO pending_withdraws(id, user_id, coins, ton_equiv, to_address, promo_code) VALUES (?, ?, ?, ?, ?, ?)",
+                (wid, user_id, coins, ton_equiv, to_address, promo_code.upper() if promo_code else None))
+    c.commit()
+    c.close()
+
+def get_pending_withdraw(wid: str) -> Optional[sqlite3.Row]:
+    c = conn()
+    cur = c.cursor()
+    cur.execute("SELECT * FROM pending_withdraws WHERE id = ?", (wid,))
+    row = cur.fetchone()
+    c.close()
+    return row
+
+def delete_pending_withdraw(wid: str):
+    c = conn()
+    cur = c.cursor()
+    cur.execute("DELETE FROM pending_withdraws WHERE id = ?", (wid,))
+    c.commit()
+    c.close()
+
+# ---------------- Keyboards ----------------
+def main_menu(user_id: int) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="👤 Профиль", callback_data="profile")],
+        [InlineKeyboardButton(text="➕ Пополнить", callback_data="deposit_menu")],
+        [InlineKeyboardButton(text="💸 Вывести", callback_data="withdraw")],
+        [InlineKeyboardButton(text="🎰 Рулетка", callback_data="roulette")],
+        [InlineKeyboardButton(text="🎁 Рефералы", callback_data="referral")]
+    ])
+    if user_id == ADMIN_ID:
+        kb.inline_keyboard.append([InlineKeyboardButton(text="🛠 Админ-панель", callback_data="admin_panel")])
+    return kb
+
+def profile_menu_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔙 Назад", callback_data="main_menu")]
+    ])
+
+# Deposit menu (two buttons)
+def deposit_menu_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔋 Пополнить", callback_data="deposit_simple")],
+        [InlineKeyboardButton(text="🎟 Ввести промокод", callback_data="deposit_with_promo")],
+        [InlineKeyboardButton(text="🔙 Назад", callback_data="main_menu")]
+    ])
+
+# Roulette buttons - use user's original layout
+def roulette_buttons():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="100", callback_data="bet_100"),
+            InlineKeyboardButton(text="200", callback_data="bet_200"),
+            InlineKeyboardButton(text="500", callback_data="bet_500")
+        ],
+        [InlineKeyboardButton(text="Своя сумма", callback_data="bet_custom")],
+        [InlineKeyboardButton(text="🔙 Назад", callback_data="back")]
+    ])
+
+# Admin panel
+def admin_panel_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📨 Рассылка", callback_data="admin_broadcast")],
+        [InlineKeyboardButton(text="💵 Выдать баланс", callback_data="admin_give_balance")],
+        [InlineKeyboardButton(text="🎁 Промокоды", callback_data="admin_promos")],
+        [InlineKeyboardButton(text="📊 Статистика", callback_data="admin_stats")],
+        [InlineKeyboardButton(text="🔙 Назад", callback_data="main_menu")]
+    ])
+
+def admin_promos_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="➕ Создать промокод", callback_data="admin_create_promo")],
+        [InlineKeyboardButton(text="📜 Список промокодов", callback_data="admin_list_promos")],
+        [InlineKeyboardButton(text="🔙 Назад", callback_data="admin_panel")]
+    ])
+
+# ---------------- FSM ----------------
+class DepositStates(StatesGroup):
+    waiting_amount = State()
+    waiting_promo_code = State()
+    waiting_screenshot = State()
+
+class WithdrawStates(StatesGroup):
+    waiting_amount = State()
+    waiting_address = State()
+
+class BetFSM(StatesGroup):
+    custom = State()
+
+class AdminPromoStates(StatesGroup):
+    choose_type = State()
+    enter_code = State()
+    enter_percent = State()
+    enter_activations = State()
+    enter_description = State()
+
+class AdminBroadcastStates(StatesGroup):
+    waiting_text = State()
+
+class AdminGiveStates(StatesGroup):
+    waiting_user = State()
+    waiting_amount = State()
+
+# ---------------- Handlers ----------------
+
+@dp.message(Command("start"))
+async def cmd_start(message: types.Message):
+    # referral: /start ref<id>
+    parts = message.text.split()
+    ref_id = None
+    if len(parts) > 1 and parts[1].startswith("ref"):
+        try:
+            ref_id = int(parts[1][3:])
+        except:
+            ref_id = None
+    created = ensure_user(message.from_user.id, message.from_user.username or "", message.from_user.full_name or "", ref_id)
+    user = get_user(message.from_user.id)
+    txt = f"Привет, {message.from_user.full_name}!\nБаланс: {user['balance']} {COIN_NAME}"
+    if created and ref_id and get_user(ref_id):
+        txt += f"\nРефереру (ID {ref_id}) начислено +{REF_BONUS} {COIN_NAME}."
+    await message.answer(txt, reply_markup=main_menu(message.from_user.id))
+
+# PROFILE
+@dp.callback_query(lambda c: c.data == "profile")
+async def cb_profile(callback: types.CallbackQuery):
+    uid = callback.from_user.id
+    user = get_user(uid)
+    if not user:
+        ensure_user(uid, callback.from_user.username or "", callback.from_user.full_name or "")
+        user = get_user(uid)
+    text = (f"📌 Профиль\nID: <code>{uid}</code>\n"
+            f"Баланс: <b>{user['balance']}</b> {COIN_NAME}\n"
+            f"Пополнено: <b>{user['deposited']}</b> {COIN_NAME}\n"
+            f"Потрачено: <b>{user['spent']}</b> {COIN_NAME}\n"
+            f"Рефералов: <b>{user['referrals_count']}</b> (заработано {user['referral_earned']} {COIN_NAME})")
+    await callback.message.edit_text(text, parse_mode="HTML", reply_markup=profile_menu_kb())
+
+@dp.callback_query(lambda c: c.data == "main_menu")
+async def cb_main_menu(callback: types.CallbackQuery):
+    await callback.message.edit_text(f"Ваш баланс: {get_user(callback.from_user.id)['balance']} {COIN_NAME}", reply_markup=main_menu(callback.from_user.id))
+
+# ---------------- DEPOSIT MENU (two buttons) ----------------
+@dp.callback_query(lambda c: c.data == "deposit_menu")
+async def cb_deposit_menu(callback: types.CallbackQuery):
+    await callback.message.edit_text("Выберите действие для пополнения:", reply_markup=deposit_menu_kb())
+
+# Simple deposit (no promo): ask TON amount -> address -> screenshot
+@dp.callback_query(lambda c: c.data == "deposit_simple")
+async def cb_deposit_simple(callback: types.CallbackQuery, state: FSMContext):
+    await callback.message.answer(f"Введите сумму TON ({MIN_DEPOSIT_TON}-{MAX_DEPOSIT_TON}):")
+    await state.set_state(DepositStates.waiting_amount)
+
+@dp.callback_query(lambda c: c.data == "deposit_with_promo")
+async def cb_deposit_with_promo(callback: types.CallbackQuery, state: FSMContext):
+    await callback.message.answer("Введите код промокода (пример: PROMO100):")
+    await state.set_state(DepositStates.waiting_promo_code)
+
+@dp.message(DepositStates.waiting_promo_code)
+async def msg_deposit_promo(msg: types.Message, state: FSMContext):
+    code = msg.text.strip().upper()
+    promo = get_promo(code)
+    if not promo or promo["type"] != "deposit":
+        return await msg.answer("Промокод не найден или не подходит для пополнения.")
+    if promo["uses"] >= promo["activations"]:
+        return await msg.answer("У этого промокода закончились активации.")
+    # store promo and ask TON
+    await state.update_data(promo_code=code)
+    await msg.answer(f"Промокод {code} принят. Теперь введите сумму TON ({MIN_DEPOSIT_TON}-{MAX_DEPOSIT_TON}):")
+    await state.set_state(DepositStates.waiting_amount)
+
+@dp.message(DepositStates.waiting_amount)
+async def msg_deposit_amount(msg: types.Message, state: FSMContext):
+    try:
+        ton = float(msg.text.replace(",", "."))
+    except:
+        return await msg.answer("Введите корректную сумму, например 1.5")
+    if not (MIN_DEPOSIT_TON <= ton <= MAX_DEPOSIT_TON):
+        return await msg.answer(f"Сумма должна быть от {MIN_DEPOSIT_TON} до {MAX_DEPOSIT_TON} TON")
+    coins = int(ton * TON_TO_COIN)
+    await state.update_data(ton=ton, coins=coins)
+    await msg.answer(f"Отправьте {ton} TON на адрес:\n<code>{TON_ADDRESS}</code>\n\nПосле отправки прикрепите скриншот транзакции.", parse_mode="HTML")
+    await state.set_state(DepositStates.waiting_screenshot)
+
+@dp.message(DepositStates.waiting_screenshot)
+async def msg_deposit_screenshot(msg: types.Message, state: FSMContext):
+    if not msg.photo:
+        return await msg.answer("Приложите фото/скриншот транзакции.")
+    data = await state.get_data()
+    ton = data.get("ton")
+    coins = data.get("coins")
+    promo_code = data.get("promo_code")
+    if ton is None or coins is None:
+        await msg.answer("Ошибка: не найдена информация о сумме. Начните заново.")
+        await state.clear()
+        return
+    file_id = msg.photo[-1].file_id
+    pid = str(uuid.uuid4())
+    create_pending_deposit(pid, msg.from_user.id, ton, coins, file_id, promo_code)
+    admin_kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✅ Подтвердить пополнение", callback_data=f"confirm_deposit:{pid}")]
+    ])
+    caption = (f"📥 Заявка на пополнение\nID: <code>{msg.from_user.id}</code>\nИмя: {msg.from_user.full_name}\n"
+               f"TON: <b>{ton}</b>\n{COIN_NAME}: <b>{coins}</b>\nPromo: {promo_code or '—'}")
+    await bot.send_photo(chat_id=ADMIN_CHANNEL, photo=file_id, caption=caption, parse_mode="HTML", reply_markup=admin_kb)
+    await msg.answer("Заявка отправлена админу. Ожидайте подтверждения.")
+    await state.clear()
+
+@dp.callback_query(lambda c: c.data.startswith("confirm_deposit:"))
+async def cb_confirm_deposit(callback: types.CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        return await callback.answer("Доступ закрыт.", show_alert=True)
+    pid = callback.data.split(":",1)[1]
+    pending = get_pending_deposit(pid)
+    if not pending:
+        await callback.answer("Заявка не найдена или уже обработана.", show_alert=True)
+        try:
+            await callback.message.edit_caption(callback.message.caption + "\n\n❗ Уже обработано.")
+        except Exception:
+            pass
+        return
+    user_id = pending["user_id"]
+    coins = int(pending["coins"])
+    promo_code = pending["promo_code"]
+    bonus = 0
+    if promo_code:
+        promo = get_promo(promo_code)
+        if promo and promo["type"] == "deposit" and promo["uses"] < promo["activations"]:
+            bonus = int(coins * promo["percent"] / 100.0)
+            coins += bonus
+            use_promo(promo_code)
+    add_balance(user_id, coins)
+    delete_pending_deposit(pid)
+    try:
+        await bot.send_message(user_id, f"✅ Пополнение подтверждено! +{coins} {COIN_NAME} (бонус {bonus}).")
+    except Exception:
+        logger.exception("Не удалось уведомить пользователя")
+    try:
+        await callback.message.edit_caption(callback.message.caption + f"\n\n✔ Подтверждено. Начислено: {coins} {COIN_NAME} (бонус: {bonus})")
+    except Exception:
+        await callback.answer("Пополнение подтверждено.")
+
+# ---------------- WITHDRAW ----------------
+@dp.callback_query(lambda c: c.data == "withdraw")
+async def cb_withdraw_start(callback: types.CallbackQuery, state: FSMContext):
+    ensure_user(callback.from_user.id, callback.from_user.username or "", callback.from_user.full_name or "")
+    await callback.message.answer(f"Введите сумму вывода в {COIN_NAME} ({MIN_WITHDRAW}-{MAX_WITHDRAW}):")
+    await state.set_state(WithdrawStates.waiting_amount)
+
+@dp.message(WithdrawStates.waiting_amount)
+async def msg_withdraw_amount(msg: types.Message, state: FSMContext):
+    try:
+        amount = int(msg.text.strip())
+    except:
+        return await msg.answer("Введите целое число.")
+    if not (MIN_WITHDRAW <= amount <= MAX_WITHDRAW):
+        return await msg.answer(f"Сумма должна быть от {MIN_WITHDRAW} до {MAX_WITHDRAW}")
+    user = get_user(msg.from_user.id)
+    if not user or user["balance"] < amount:
+        return await msg.answer("Недостаточно средств.")
+    await state.update_data(amount=amount)
+    await msg.answer("Введите TON-адрес для вывода:")
+    await state.set_state(WithdrawStates.waiting_address)
+
+@dp.message(WithdrawStates.waiting_address)
+async def msg_withdraw_address(msg: types.Message, state: FSMContext):
+    address = msg.text.strip()
+    data = await state.get_data()
+    amount = data.get("amount")
+    if amount is None:
+        await msg.answer("Ошибка. Попробуйте снова.")
+        await state.clear()
+        return
+    ton_equiv = round(amount / WITHDRAW_COINS_PER_TON, 6)
+    wid = str(uuid.uuid4())
+    create_pending_withdraw(wid, msg.from_user.id, amount, ton_equiv, address, None)
+    admin_kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✅ Подтвердить вывод", callback_data=f"confirm_withdraw:{wid}")]
+    ])
+    text = (f"📤 Запрос на вывод\nID: <code>{msg.from_user.id}</code>\n"
+            f"Сумма: <b>{amount} {COIN_NAME}</b>\n"
+            f"≈ {ton_equiv} TON\n"
+            f"Адрес: <code>{address}</code>")
+    await bot.send_message(chat_id=ADMIN_CHANNEL, text=text, parse_mode="HTML", reply_markup=admin_kb)
+    await msg.answer("Заявка отправлена админу. Ожидайте подтверждения.")
+    await state.clear()
+
+@dp.callback_query(lambda c: c.data.startswith("confirm_withdraw:"))
+async def cb_confirm_withdraw(callback: types.CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        return await callback.answer("Доступ закрыт.", show_alert=True)
+    wid = callback.data.split(":",1)[1]
+    pending = get_pending_withdraw(wid)
+    if not pending:
+        await callback.answer("Заявка не найдена или уже обработана.", show_alert=True)
+        try:
+            await callback.message.edit_text(callback.message.text + "\n\n❗ Уже обработано.")
+        except Exception:
+            pass
+        return
+    user_id = pending["user_id"]
+    coins = pending["coins"]
+    ton_equiv = pending["ton_equiv"]
+    promo_code = pending["promo_code"]
+    user = get_user(user_id)
+    if not user or user["balance"] < coins:
+        return await callback.answer("Недостаточно средств у пользователя!", show_alert=True)
+    bonus_ton = 0.0
+    if promo_code:
+        promo = get_promo(promo_code)
+        if promo and promo["type"] == "withdraw" and promo["uses"] < promo["activations"]:
+            bonus_ton = ton_equiv * (promo["percent"] / 100.0)
+            use_promo(promo_code)
+    deduct_balance(user_id, coins)
+    delete_pending_withdraw(wid)
+    try:
+        total_ton = round(ton_equiv + bonus_ton, 6)
+        await bot.send_message(user_id, f"✅ Вывод подтверждён админом.\nСписано: {coins} {COIN_NAME}\nОтправим ~{total_ton} TON (бонус: {round(bonus_ton,6)} TON).")
+    except Exception:
+        logger.exception("Не удалось уведомить пользователя")
+    try:
+        await callback.message.edit_text(callback.message.text + f"\n\n✔ Подтверждено. Списано: {coins} {COIN_NAME}. Бонус TON: {round(bonus_ton,6)}")
+    except Exception:
+        await callback.answer("Вывод подтверждён.")
+
+# ---------------- ROULETTE (your original) ----------------
+# Buttons and handlers match your provided code, adapted to DB usage
+
+# Roulette menu
+@dp.callback_query(lambda c: c.data == "roulette")
+async def roulette_start(cb: types.CallbackQuery):
+    await cb.message.edit_text("🎰 Выберите сумму ставки:", reply_markup=roulette_buttons())
+
+# FSM for custom bet
+class BetState(StatesGroup):
+    custom = State()
+
+@dp.callback_query(lambda c: c.data == "bet_custom")
+async def custom_bet(cb: types.CallbackQuery, state: FSMContext):
+    await cb.message.answer("Введите сумму ставки:")
+    await state.set_state(BetState.custom)
+
+@dp.message(BetState.custom)
+async def process_custom_bet(msg: types.Message, state: FSMContext):
+    try:
+        amount = int(msg.text.strip())
+        if amount <= 0:
+            raise ValueError
+    except:
+        await msg.answer("Введите корректное число!")
+        return
+    await state.clear()
+    await start_spin(msg, amount)
+
+@dp.callback_query(lambda c: c.data == "back")
+async def roulette_back(cb: types.CallbackQuery):
+    # Return to main menu
+    uid = cb.from_user.id
+    user = get_user(uid)
+    bal = user['balance'] if user else 0
+    await cb.message.edit_text(f"Добро пожаловать! Баланс: {bal} {COIN_NAME}", reply_markup=main_menu(uid))
+
+# standard bets (100/200/500)
+@dp.callback_query(lambda c: c.data.startswith("bet_") and c.data != "bet_custom")
+async def bet_callback(cb: types.CallbackQuery):
+    data = cb.data  # e.g., bet_100
+    amount = int(data.split("_")[1])
+    await start_spin(cb.message, amount, uid=cb.from_user.id)
+
+# core spin logic (matching probabilities and multipliers)
+async def start_spin(message, amount, uid=None):
+    if not uid:
+        uid = message.from_user.id
+    user = get_user(uid)
+    if not user:
+        await message.answer("Пользователь не найден.")
+        return
+    if user['balance'] < amount:
+        await message.answer("Недостаточно GoCoin!")
+        return
+    # Deduct bet
+    deduct_balance(uid, amount)
+    # Probabilities:
+    # x0.5 = 60%
+    # x1   = 29% (from 61 to 89 inclusive -> 29 numbers)
+    # x2   = 10% (90-99)
+    # x2.5 = 1% (100)
+    roll = random.randint(1, 100)
+    if roll <= 60:
+        k = 0.5
+    elif roll <= 89:
+        k = 1
+    elif roll <= 99:
+        k = 2
+    else:
+        k = 2.5
+    win = int(amount * k)
+    add_balance(uid, win)
+    # reply
+    await message.answer(
+        (f"🎰 Ваша ставка: {amount}\n"
+         f"📍 Множитель: x{k}\n"
+         f"💰 Вы выиграли: {win}"),
+        reply_markup=main_menu(uid)
+    )
+
+# ---------------- REFERRAL ----------------
+@dp.callback_query(lambda c: c.data == "referral")
+async def cb_referral(cb: types.CallbackQuery):
+    uid = cb.from_user.id
+    user = get_user(uid)
+    if not user:
+        ensure_user(uid, cb.from_user.username or "", cb.from_user.full_name or "")
+        user = get_user(uid)
+    bot_info = await bot.get_me()
+    link = f"https://t.me/{bot_info.username}?start=ref{uid}"
+    await cb.message.edit_text(
+        (f"🎁 Реферальная система\nВаш баланс: {user['balance']} {COIN_NAME}\n"
+         f"Рефералов: {user['referrals_count']}\nЗаработано от рефералов: {user['referral_earned']} {COIN_NAME}\n\n"
+         f"Поделитесь ссылкой и получайте +{REF_BONUS} {COIN_NAME} за каждого нового пользователя:\n{link}"),
+        reply_markup=profile_menu_kb()
+    )
+
+# ---------------- ADMIN PANEL ----------------
+@dp.callback_query(lambda c: c.data == "admin_panel")
+async def cb_admin_panel(cb: types.CallbackQuery):
+    if cb.from_user.id != ADMIN_ID:
+        return await cb.answer("Доступ закрыт.", show_alert=True)
+    await cb.message.edit_text("🛠 Админ-панель", reply_markup=admin_panel_kb())
+
+# Admin: promos menu
+@dp.callback_query(lambda c: c.data == "admin_promos")
+async def cb_admin_promos(cb: types.CallbackQuery):
+    if cb.from_user.id != ADMIN_ID:
+        return await cb.answer("Доступ закрыт.", show_alert=True)
+    await cb.message.edit_text("Промокоды", reply_markup=admin_promos_kb())
+
+# Create promo flow
+@dp.callback_query(lambda c: c.data == "admin_create_promo")
+async def cb_admin_create_promo(cb: types.CallbackQuery, state: FSMContext):
+    if cb.from_user.id != ADMIN_ID:
+        return await cb.answer("Доступ закрыт.", show_alert=True)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Пополнение (+%)", callback_data="promo_type:deposit")],
+        [InlineKeyboardButton(text="Вывод (+% к выводу)", callback_data="promo_type:withdraw")],
+        [InlineKeyboardButton(text="Отмена", callback_data="admin_promos")]
+    ])
+    await cb.message.edit_text("Выберите тип промокода:", reply_markup=kb)
+    await state.set_state(AdminPromoStates.choose_type)
+
+@dp.callback_query(lambda c: c.data.startswith("promo_type:"))
+async def cb_promo_type(cb: types.CallbackQuery, state: FSMContext):
+    if cb.from_user.id != ADMIN_ID:
+        return await cb.answer("Доступ закрыт.", show_alert=True)
+    _, ptype = cb.data.split(":",1)
+    await state.update_data(promo_type=ptype)
+    await cb.message.answer("Введи код промокода (пример: PROMO100):")
+    await state.set_state(AdminPromoStates.enter_code)
+
+@dp.message(AdminPromoStates.enter_code)
+async def msg_admin_enter_code(msg: types.Message, state: FSMContext):
+    code = msg.text.strip().upper()
+    await state.update_data(code=code)
+    await msg.answer("Введи процент (целое число, например 15 = 15%):")
+    await state.set_state(AdminPromoStates.enter_percent)
+
+@dp.message(AdminPromoStates.enter_percent)
+async def msg_admin_enter_percent(msg: types.Message, state: FSMContext):
+    try:
+        percent = int(msg.text.strip())
+    except:
+        return await msg.answer("Введи целое число процентов.")
+    await state.update_data(percent=percent)
+    await msg.answer("Введи количество активаций (сколько раз можно применить):")
+    await state.set_state(AdminPromoStates.enter_activations)
+
+@dp.message(AdminPromoStates.enter_activations)
+async def msg_admin_enter_activations(msg: types.Message, state: FSMContext):
+    try:
+        activ = int(msg.text.strip())
+    except:
+        return await msg.answer("Введи целое число активаций.")
+    await state.update_data(activations=activ)
+    await msg.answer("Введи текст описания/сообщения для промокода (короткое описание):")
+    await state.set_state(AdminPromoStates.enter_description)
+
+@dp.message(AdminPromoStates.enter_description)
+async def msg_admin_enter_description(msg: types.Message, state: FSMContext):
+    desc = msg.text.strip()
+    data = await state.get_data()
+    code = data.get("code")
+    ptype = data.get("promo_type")
+    percent = data.get("percent")
+    activ = data.get("activations")
+    create_promo(code, ptype, percent, activ, desc)
+    await msg.answer(f"Промокод {code} создан: тип={ptype}, {percent}%, активаций={activ}\nОписание: {desc}", reply_markup=admin_panel_kb())
+    await state.clear()
+
+@dp.callback_query(lambda c: c.data == "admin_list_promos")
+async def cb_admin_list_promos(cb: types.CallbackQuery):
+    if cb.from_user.id != ADMIN_ID:
+        return await cb.answer("Доступ закрыт.", show_alert=True)
+    promos = list_promos()
+    if not promos:
+        return await cb.message.edit_text("Промокодов нет.", reply_markup=admin_promos_kb())
+    texts = []
+    kb = InlineKeyboardMarkup()
+    for p in promos:
+        texts.append(f"{p['code']} — {p['type']} — {p['percent']}% — uses {p['uses']}/{p['activations']}\n{p['description']}")
+        kb.inline_keyboard.append([InlineKeyboardButton(text=f"Удалить {p['code']}", callback_data=f"admin_delete_promo:{p['code']}")])
+    kb.inline_keyboard.append([InlineKeyboardButton(text="🔙 Назад", callback_data="admin_promos")])
+    await cb.message.edit_text("\n\n".join(texts), reply_markup=kb)
+
+@dp.callback_query(lambda c: c.data.startswith("admin_delete_promo:"))
+async def cb_admin_delete_promo(cb: types.CallbackQuery):
+    if cb.from_user.id != ADMIN_ID:
+        return await cb.answer("Доступ закрыт.", show_alert=True)
+    code = cb.data.split(":",1)[1]
+    delete_promo(code)
+    await cb.answer(f"Промокод {code} удалён.", show_alert=True)
+    await cb.message.edit_text("Промокод удалён.", reply_markup=admin_promos_kb())
+
+# Admin broadcast
+@dp.callback_query(lambda c: c.data == "admin_broadcast")
+async def cb_admin_broadcast(cb: types.CallbackQuery, state: FSMContext):
+    if cb.from_user.id != ADMIN_ID:
+        return await cb.answer("Доступ закрыт.", show_alert=True)
+    await cb.message.answer("Введите текст рассылки (HTML разрешён):")
+    await state.set_state(AdminBroadcastStates.waiting_text)
+
+@dp.message(AdminBroadcastStates.waiting_text)
+async def msg_admin_broadcast(msg: types.Message, state: FSMContext):
+    text = msg.text
+    c = conn()
+    cur = c.cursor()
+    cur.execute("SELECT user_id FROM users")
+    rows = cur.fetchall()
+    c.close()
+    count = 0
+    for r in rows:
+        uid = r["user_id"]
+        try:
+            asyncio.create_task(bot.send_message(uid, text, parse_mode="HTML"))
+            count += 1
+        except Exception:
+            logger.exception(f"Cannot send to {uid}")
+    await msg.answer(f"Рассылка отправлена примерно {count} пользователям.")
+    await state.clear()
+
+# Admin: give balance
+@dp.callback_query(lambda c: c.data == "admin_give_balance")
+async def cb_admin_give(cq: types.CallbackQuery, state: FSMContext):
+    if cq.from_user.id != ADMIN_ID:
+        return await cq.answer("Доступ закрыт.", show_alert=True)
+    await cq.message.answer("Введите ID пользователя, которому хотите дать баланс:")
+    await state.set_state(AdminGiveStates.waiting_user)
+
+@dp.message(AdminGiveStates.waiting_user)
+async def msg_admin_target(msg: types.Message, state: FSMContext):
+    try:
+        uid = int(msg.text.strip())
+    except:
+        return await msg.answer("Введите корректный числовой ID.")
+    await state.update_data(target_user=uid)
+    await msg.answer("Введите сумму GoCoin:")
+    await state.set_state(AdminGiveStates.waiting_amount)
+
+@dp.message(AdminGiveStates.waiting_amount)
+async def msg_admin_amount(msg: types.Message, state: FSMContext):
+    data = await state.get_data()
+    uid = data.get("target_user")
+    if not uid:
+        await msg.answer("Ошибка. Начните заново.")
+        await state.clear()
+        return
+    try:
+        amount = int(msg.text.strip())
+    except:
+        return await msg.answer("Введите число.")
+    ensure_user(uid)
+    add_balance(uid, amount)
+    await msg.answer(f"Пользователю {uid} выдано {amount} {COIN_NAME}.")
+    try:
+        await bot.send_message(uid, f"Вам выдано админом {amount} {COIN_NAME}.")
+    except:
+        logger.exception("Cannot notify user")
+    await state.clear()
+
+@dp.callback_query(lambda c: c.data == "admin_stats")
+async def cb_admin_stats(cb: types.CallbackQuery):
+    if cb.from_user.id != ADMIN_ID:
+        return await cb.answer("Доступ закрыт.", show_alert=True)
+    c = conn()
+    cur = c.cursor()
+    cur.execute("SELECT COUNT(*) as cnt FROM users")
+    total_users = cur.fetchone()["cnt"]
+    cur.execute("SELECT SUM(balance + deposited + spent) as s FROM users")
+    s = cur.fetchone()["s"] or 0
+    c.close()
+    await cb.message.edit_text(f"Пользователей в БД: {total_users}\nОбщая условная сумма: {s} {COIN_NAME}", reply_markup=admin_panel_kb())
+
+# ---------------- Run ----------------
+async def main():
+    init_db()
+    logger.info("Bot starting...")
+    await dp.start_polling(bot)
+
+if __name__ == "__main__":
+    asyncio.run(main())
